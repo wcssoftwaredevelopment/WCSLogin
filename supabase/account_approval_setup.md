@@ -12,6 +12,28 @@ project, usage, and session access to confirmed, approved users (and
 administrators). The approval migration also guards the billing-summary,
 receipt, and billing-settings RPCs.
 
+## Calendar-day CAD subscription access
+
+For unlimited CAD usage during a valid subscription period, apply the SQL files
+in this order:
+
+1. `schema.sql`
+2. `admin_platform_extension.sql`
+3. `manual_subscription_payment_confirmation.sql`
+4. `user_billing_documents.sql` and any other existing billing/dashboard SQL
+5. `account_approval_workflow.sql`
+6. `subscription_usage_entitlement_fix.sql`
+
+Apply the entitlement migration last, and re-apply it after any later update to
+`admin_platform_extension.sql`. It replaces the CAD-session entitlement RPCs
+with calendar-date checks and does not update subscription, payment, or usage
+records. The legacy usage-minute columns and history remain for analytics.
+Subscriptions must have an eligible `active` or `trialing` status, a start
+date that has arrived, and a future expiry date. A missing expiry date is not
+treated as unlimited access; set valid dates through the Admin workflow.
+For an existing project, do not rerun already-applied base scripts; apply only
+missing dependencies, then run `subscription_usage_entitlement_fix.sql` last.
+
 ## Email delivery
 
 There was no email provider configured in the project. This workflow uses the

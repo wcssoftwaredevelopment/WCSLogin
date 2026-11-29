@@ -4,6 +4,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const HANDOFF_PATH = '/api/wincad/handoffs';
 const DASHBOARD_HANDOFF_PATH = '/api/wincad/dashboard-handoffs';
 const CONFIG_PATH = '/api/wincad/config';
+const logAuthStage = (stage) => console.info(`[WinCAD auth] ${stage}`);
 
 const sendJson = (response, status, value) => {
   response.statusCode = status;
@@ -57,9 +58,15 @@ const readSessionAuthorization = async ({ supabaseUrl, anonKey, accessToken }) =
     Authorization: `Bearer ${accessToken}`
   };
   const userResponse = await fetch(`${supabaseUrl}/auth/v1/user`, { headers });
-  if (!userResponse.ok) return null;
+  if (!userResponse.ok) {
+    logAuthStage(`supabase.user_rejected_http_${userResponse.status}`);
+    return null;
+  }
   const user = await userResponse.json();
-  if (!user?.id || !(user.email_confirmed_at || user.confirmed_at)) return null;
+  if (!user?.id || !(user.email_confirmed_at || user.confirmed_at)) {
+    logAuthStage('supabase.user_missing_or_unconfirmed');
+    return null;
+  }
 
   const profileUrl = new URL(`${supabaseUrl}/rest/v1/profiles`);
   profileUrl.searchParams.set('id', `eq.${user.id}`);
@@ -70,7 +77,10 @@ const readSessionAuthorization = async ({ supabaseUrl, anonKey, accessToken }) =
   const profileResponse = await fetch(profileUrl, {
     headers: { ...headers, Accept: 'application/json' }
   });
-  if (!profileResponse.ok) return null;
+  if (!profileResponse.ok) {
+    logAuthStage(`supabase.profile_rejected_http_${profileResponse.status}`);
+    return null;
+  }
 
   const profiles = await profileResponse.json();
   const profile = Array.isArray(profiles) ? profiles[0] : null;
@@ -81,9 +91,11 @@ const readSessionAuthorization = async ({ supabaseUrl, anonKey, accessToken }) =
     || String(profile.approval_status).toUpperCase() !== 'APPROVED'
     || !['admin', 'user'].includes(role)
     || role === 'user' && softwareAccessStatus !== 'ACTIVE') {
+    logAuthStage('supabase.profile_authorization_denied');
     return null;
   }
 
+  logAuthStage(`supabase.profile_authorized_role_${role}`);
   return { userId: user.id, role };
 };
 
@@ -114,6 +126,7 @@ export function createWincadHandoffMiddleware({
     }
 
     if (requestUrl.pathname === CONFIG_PATH && request.method === 'GET') {
+      logAuthStage('config.requested');
       sendJson(response, 200, {
         supabaseUrl,
         anonKey,
@@ -123,7 +136,9 @@ export function createWincadHandoffMiddleware({
     }
 
     if (requestUrl.pathname === HANDOFF_PATH && request.method === 'POST') {
+      logAuthStage('handoff.issue_received');
       if (request.headers.origin !== authOrigin) {
+        logAuthStage('handoff.issue_origin_rejected');
         sendJson(response, 403, { error: 'The authentication origin is not allowed.' });
         return;
       }
@@ -136,6 +151,7 @@ export function createWincadHandoffMiddleware({
           || body.accessToken.length > 8192
           || typeof body.refreshToken !== 'string'
           || body.refreshToken.length > 8192) {
+          logAuthStage('handoff.issue_payload_rejected');
           sendJson(response, 400, { error: 'The authentication handoff request is invalid.' });
           return;
         }
@@ -146,6 +162,7 @@ export function createWincadHandoffMiddleware({
           accessToken: body.accessToken
         });
         if (!authorization || authorization.role !== 'user') {
+          logAuthStage('handoff.issue_authorization_denied');
           sendJson(response, 403, { error: 'This account is not authorized to open WinCAD.' });
           return;
         }
@@ -156,12 +173,15 @@ export function createWincadHandoffMiddleware({
           userId: authorization.userId
         });
         if (!code) {
+          logAuthStage('handoff.issue_code_creation_denied');
           sendJson(response, 409, { error: 'This WinCAD sign-in request has already been used.' });
           return;
         }
 
+        logAuthStage('handoff.one_time_code_issued');
         sendJson(response, 200, { code, callbackUrl });
       } catch (error) {
+        logAuthStage(`handoff.issue_failed_${error instanceof Error ? error.name : 'unknown'}`);
         if (!response.headersSent) {
           sendJson(response, 400, { error: error.message || 'Could not create the WinCAD handoff.' });
         }
@@ -170,6 +190,7 @@ export function createWincadHandoffMiddleware({
     }
 
     if (requestUrl.pathname === DASHBOARD_HANDOFF_PATH && request.method === 'POST') {
+      logAuthStage('dashboard_handoff.received');
       try {
         const body = await readJsonBody(request);
         if (typeof body.state !== 'string'
@@ -212,24 +233,29 @@ export function createWincadHandoffMiddleware({
     }
 
     if (requestUrl.pathname === `${HANDOFF_PATH}/exchange` && request.method === 'POST') {
+      logAuthStage('handoff.exchange_received');
       try {
         const body = await readJsonBody(request);
         if (typeof body.code !== 'string'
           || !/^[A-Za-z0-9_-]{32,128}$/.test(body.code)
           || typeof body.state !== 'string'
           || !/^[A-Za-z0-9_-]{32,128}$/.test(body.state)) {
+          logAuthStage('handoff.exchange_payload_rejected');
           sendJson(response, 400, { error: 'The one-time handoff code is invalid.' });
           return;
         }
 
         const session = store.consume(body.code, body.state);
         if (!session) {
+          logAuthStage('handoff.exchange_expired_or_replayed');
           sendJson(response, 401, { error: 'The one-time handoff code expired or was already used.' });
           return;
         }
 
+        logAuthStage('handoff.exchange_succeeded');
         sendJson(response, 200, session);
       } catch (error) {
+        logAuthStage(`handoff.exchange_failed_${error instanceof Error ? error.name : 'unknown'}`);
         if (!response.headersSent) {
           sendJson(response, 400, { error: error.message || 'Could not exchange the WinCAD handoff.' });
         }

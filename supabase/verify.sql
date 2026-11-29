@@ -67,6 +67,7 @@ WHERE routine_schema = 'public'
     'handle_new_auth_user',
     'sync_auth_user_email',
     'is_admin',
+    'current_calendar_subscription_id',
     'start_usage_session',
     'end_usage_session'
   )
@@ -187,6 +188,7 @@ WHERE routine_schema = 'public'
     'admin_deactivate_subscription_plan',
     'admin_assign_subscription',
     'admin_get_or_create_subscription_invoice',
+    'current_calendar_subscription_id',
     'start_usage_session',
     'guard_paused_software_access'
   )

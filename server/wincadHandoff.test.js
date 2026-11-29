@@ -91,6 +91,46 @@ test('only an approved User can receive and exchange a dashboard handoff code', 
   }
 });
 
+test('an approved User can complete the one-time WinCAD desktop sign-in handoff', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = mockSupabaseFetch('user');
+  try {
+    const store = createWincadHandoffStore({ createCode: () => 'y'.repeat(43) });
+    const middleware = createWincadHandoffMiddleware({
+      supabaseUrl: 'https://supabase.example',
+      anonKey: 'public-key',
+      authOrigin,
+      store
+    });
+    const tokens = { accessToken: 'access-token', refreshToken: 'refresh-token', state };
+    const issued = await invokeMiddleware(middleware, {
+      path: '/api/wincad/handoffs',
+      origin: authOrigin,
+      body: tokens
+    });
+
+    assert.equal(issued.status, 200);
+    assert.match(issued.body.code, /^[A-Za-z0-9_-]{32,128}$/);
+
+    const exchanged = await invokeMiddleware(middleware, {
+      path: '/api/wincad/handoffs/exchange',
+      body: { code: issued.body.code, state }
+    });
+    assert.equal(exchanged.status, 200);
+    assert.equal(exchanged.body.userId, 'user-id');
+    assert.equal(exchanged.body.access_token, tokens.accessToken);
+    assert.equal(exchanged.body.refresh_token, tokens.refreshToken);
+
+    const replay = await invokeMiddleware(middleware, {
+      path: '/api/wincad/handoffs/exchange',
+      body: { code: issued.body.code, state }
+    });
+    assert.equal(replay.status, 401);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('an Admin cannot receive either a WinCAD CAD or User Dashboard handoff', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = mockSupabaseFetch('admin');

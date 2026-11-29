@@ -299,14 +299,13 @@ BEGIN
   WHERE s.user_id = v_user_id
     AND s.subscription_status IN ('trialing', 'active')
     AND s.start_date <= v_started_at
-    AND (s.end_date IS NULL OR s.end_date > v_started_at)
-    AND s.remaining_time > 0
+    AND s.end_date > v_started_at
   ORDER BY s.start_date DESC, s.created_at DESC
   LIMIT 1
   FOR UPDATE;
 
   IF v_subscription_id IS NULL THEN
-    RAISE EXCEPTION 'An active subscription with remaining time is required'
+    RAISE EXCEPTION 'An active subscription within its calendar validity period is required'
       USING ERRCODE = '55000';
   END IF;
 

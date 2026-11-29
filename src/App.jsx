@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { generateInvoicePdf, generateReceiptPdf } from './lib/billingDocuments';
+import { getSubscriptionCalendarView } from './lib/subscriptionCalendar';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import documentPdfFontUrl from './assets/fonts/NotoSans.ttf?url';
@@ -1260,10 +1261,11 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
         )}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
-            <thead><tr className="border-b border-slate-200 text-slate-400 uppercase"><th className="pb-3">User Name</th><th className="pb-3">Plan</th><th className="pb-3">Invoice</th><th className="pb-3">Payment</th><th className="pb-3">Receipt</th></tr></thead>
+            <thead><tr className="border-b border-slate-200 text-slate-400 uppercase"><th className="pb-3 pr-3">User Name</th><th className="pb-3 pr-3">Plan</th><th className="pb-3 pr-3">Status</th><th className="pb-3 pr-3">Validity Dates</th><th className="pb-3 pr-3">Duration</th><th className="pb-3 pr-3">Days Passed</th><th className="pb-3 pr-3">Days Remaining</th><th className="pb-3 pr-3">Invoice</th><th className="pb-3 pr-3">Payment</th><th className="pb-3">Receipt</th></tr></thead>
             <tbody className="divide-y divide-slate-100">
               {matchingUsers.map((user) => {
                 const subscription = (adminData.subscriptions || []).find((item) => item.user_id === user.id);
+                const calendar = getSubscriptionCalendarView(subscription);
                 const hasManualPaymentOverride = subscription
                   && Object.prototype.hasOwnProperty.call(manualPaymentOverrides, subscription.id);
                 const manualPaymentConfirmed = subscription
@@ -1293,6 +1295,19 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
                         {activePlans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name} — {plan.duration_value || plan.duration_days} {plan.duration_unit || 'Days'} — {formatInr(plan.amount ?? plan.price)}</option>)}
                       </select>
                     </td>
+                    <td className="py-3 pr-3">
+                      <span className={calendar.isCurrent ? 'text-emerald-700' : 'text-slate-600'}>
+                        {calendar.status}
+                      </span>
+                    </td>
+                    <td className="py-3 pr-3 whitespace-nowrap">
+                      {subscription?.start_date ? new Date(subscription.start_date).toLocaleDateString() : '—'}
+                      {' → '}
+                      {subscription?.end_date ? new Date(subscription.end_date).toLocaleDateString() : '—'}
+                    </td>
+                    <td className="py-3 pr-3 whitespace-nowrap">{calendar.totalDays ? `${calendar.totalDays} days` : '—'}</td>
+                    <td className="py-3 pr-3 whitespace-nowrap">{subscription ? `${calendar.daysPassed} days` : '—'}</td>
+                    <td className="py-3 pr-3 whitespace-nowrap">{subscription ? `${calendar.daysRemaining} days` : '—'}</td>
                     <td className="py-3"><button type="button" disabled={!subscription} onClick={() => openInvoice(user, subscription)} className="px-3 py-1.5 rounded-lg border border-slate-300 disabled:opacity-40">Invoice</button></td>
                     <td className="py-3">
                       <label className="inline-flex items-center gap-2">
@@ -1786,6 +1801,9 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
     const subscriptionsInRange = (adminData.subscriptions || []).filter((subscription) =>
       isInRange(subscription.created_at || subscription.start_date)
     );
+    const usageLogsInRange = (adminData.usageLogs || []).filter((log) =>
+      isInRange(log.session_start)
+    );
     const projectsInRange = (adminData.projects || []).filter((project) =>
       isInRange(project.created_at)
     );
@@ -1794,7 +1812,7 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
     const successfulPayments = paymentsInRange.filter((payment) => payment.countsAsRevenue);
     const totalRevenue = successfulPayments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
     const activeSubscriptions = subscriptionsInRange.filter((subscription) =>
-      ['active', 'trialing'].includes(String(subscription.subscription_status).toLowerCase())
+      getSubscriptionCalendarView(subscription, now).isCurrent
     ).length;
 
     const registrationBuckets = {};
@@ -1890,12 +1908,43 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
       value: users
     }));
 
+    const effectiveSubscriptionStatuses = subscriptionsInRange.map((item) => ({
+      item,
+      status: getSubscriptionCalendarView(item, now).status
+    }));
     const subscriptionStatusData = [
-      { status: 'Active', value: subscriptionsInRange.filter((item) => String(item.subscription_status).toLowerCase() === 'active').length },
-      { status: 'Expired', value: subscriptionsInRange.filter((item) => String(item.subscription_status).toLowerCase() === 'expired').length },
-      { status: 'Pending', value: subscriptionsInRange.filter((item) => ['trialing', 'pending'].includes(String(item.subscription_status).toLowerCase()) || String(item.payment_status).toLowerCase() === 'pending').length },
-      { status: 'Canceled', value: subscriptionsInRange.filter((item) => ['canceled', 'cancelled'].includes(String(item.subscription_status).toLowerCase())).length }
-    ];
+      'Active', 'Trialing', 'Scheduled', 'Expired', 'Pending',
+      'Canceled', 'Suspended', 'Past Due'
+    ].map((status) => ({
+      status,
+      value: effectiveSubscriptionStatuses.filter((item) =>
+        item.status.toLowerCase() === status.toLowerCase()
+      ).length
+    })).filter((item) => item.value > 0);
+
+    const usageByUser = {};
+    usageLogsInRange.forEach((log) => {
+      const userId = log.user_id;
+      if (!usageByUser[userId]) {
+        usageByUser[userId] = {
+          user: getUserName(userId),
+          sessions: 0,
+          minutes: 0
+        };
+      }
+      usageByUser[userId].sessions += 1;
+      const duration = Number(log.duration_minutes || 0);
+      if (Number.isFinite(duration) && duration > 0) {
+        usageByUser[userId].minutes += duration;
+      }
+    });
+    const usageAnalyticsData = Object.values(usageByUser)
+      .sort((a, b) => b.minutes - a.minutes)
+      .slice(0, 10);
+    const totalUsageMinutes = usageLogsInRange.reduce((total, log) => {
+      const duration = Number(log.duration_minutes || 0);
+      return total + (Number.isFinite(duration) && duration > 0 ? duration : 0);
+    }, 0);
 
     const query = search.trim().toLowerCase();
     let reportRows = [];
@@ -1924,15 +1973,20 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
     } else if (reportCategory === 'subscriptions') {
       reportRows = subscriptionsInRange
         .filter((item) => !query || getUserName(item.user_id).toLowerCase().includes(query) || String(item.plan_name || '').toLowerCase().includes(query))
-        .map((item) => ({
-          User: getUserName(item.user_id),
-          Plan: item.plan_name,
-          Status: item.subscription_status,
-          'Payment Status': item.manual_payment_confirmed ? 'paid' : 'pending',
-          'Duration Days': item.duration_days || '—',
-          'Start Date': item.start_date ? new Date(item.start_date).toLocaleString() : '—',
-          'Expiry Date': item.end_date ? new Date(item.end_date).toLocaleString() : '—'
-        }));
+        .map((item) => {
+          const calendar = getSubscriptionCalendarView(item, now);
+          return {
+            User: getUserName(item.user_id),
+            Plan: item.plan_name,
+            Status: calendar.status,
+            'Payment Status': item.manual_payment_confirmed ? 'paid' : 'pending',
+            'Duration Days': calendar.totalDays || '—',
+            'Start Date': item.start_date ? new Date(item.start_date).toLocaleString() : '—',
+            'Expiry Date': item.end_date ? new Date(item.end_date).toLocaleString() : '—',
+            'Days Passed': calendar.daysPassed,
+            'Days Remaining': calendar.daysRemaining
+          };
+        });
     } else if (reportCategory === 'payments') {
       reportRows = paymentsInRange
         .filter((item) => !query || getUserName(item.user_id).toLowerCase().includes(query))
@@ -1944,6 +1998,18 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
           Date: item.manualPaymentConfirmationDate
             ? new Date(item.manualPaymentConfirmationDate).toLocaleString()
             : '—'
+        }));
+    } else if (reportCategory === 'usage') {
+      reportRows = usageLogsInRange
+        .filter((item) => !query
+          || getUserName(item.user_id).toLowerCase().includes(query)
+          || String(item.activity_description || '').toLowerCase().includes(query))
+        .map((item) => ({
+          User: getUserName(item.user_id),
+          'Session Start': item.session_start ? new Date(item.session_start).toLocaleString() : '—',
+          'Session End': item.session_end ? new Date(item.session_end).toLocaleString() : 'In progress',
+          'Duration (minutes)': Number(item.duration_minutes || 0),
+          Activity: item.activity_description || 'CAD session'
         }));
     } else if (reportCategory === 'projects') {
       reportRows = projectsInRange
@@ -2009,6 +2075,7 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
                   <option value="payments">Payment Reports</option>
                   <option value="projects">CAD Project Reports</option>
                   <option value="activity">System Activity Reports</option>
+                  <option value="usage">CAD Usage Reports</option>
                 </select>
               </label>
             </div>
@@ -2109,6 +2176,40 @@ const AdminManagementView = ({ title, usersList, adminData, adminLoading, usersL
               <h4 className="text-sm font-semibold mb-4">Subscription Status</h4>
               <div className="h-72"><ResponsiveContainer><BarChart data={subscriptionStatusData}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="status" /><YAxis allowDecimals={false} /><Tooltip /><Bar dataKey="value" fill="#0B4DA2" /></BarChart></ResponsiveContainer></div>
             </div>
+          </div>
+        </section>
+
+        <section className="space-y-4">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">CAD Usage Analytics</h3>
+            <p className="mt-1 text-xs text-slate-500">Showing the latest 1,000 session records. Recorded duration is for reporting only and does not limit subscription access.</p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="bg-white p-5 rounded-xl border border-slate-200/90 shadow-xs">
+              <span className="text-xs font-medium text-slate-500">CAD Sessions</span>
+              <div className="text-2xl font-bold text-slate-900 mt-3">{usageLogsInRange.length}</div>
+            </div>
+            <div className="bg-white p-5 rounded-xl border border-slate-200/90 shadow-xs">
+              <span className="text-xs font-medium text-slate-500">Recorded CAD Usage</span>
+              <div className="text-2xl font-bold text-slate-900 mt-3">{totalUsageMinutes} minutes</div>
+            </div>
+          </div>
+          <div className="bg-white p-5 rounded-xl border border-slate-200/90 shadow-xs">
+            <h4 className="text-sm font-semibold mb-4">Top Users by Recorded CAD Minutes</h4>
+            {usageAnalyticsData.length ? (
+              <div className="h-72">
+                <ResponsiveContainer>
+                  <BarChart data={usageAnalyticsData}>
+                    <CartesianGrid strokeDasharray="3 3" />
+                    <XAxis dataKey="user" />
+                    <YAxis allowDecimals={false} />
+                    <Tooltip />
+                    <Legend />
+                    <Bar dataKey="minutes" name="CAD Minutes" fill="#0B4DA2" />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : <p className="text-sm text-slate-500">No CAD sessions in the selected period.</p>}
           </div>
         </section>
 
@@ -2754,7 +2855,7 @@ const UserDashboard = ({ user, onLogout, onResendVerification, onOpenBackendModa
 
         const [subscriptionResult, paymentResult] = await Promise.all([
           supabase.from('subscriptions')
-            .select('id, user_id, plan_id, plan_name, duration_days, usage_limit, used_time, remaining_time, subscription_status, start_date, end_date, manual_payment_confirmed, manual_payment_confirmed_at, created_at')
+            .select('id, user_id, plan_id, plan_name, duration_days, subscription_status, start_date, end_date, manual_payment_confirmed, manual_payment_confirmed_at, created_at')
             .eq('user_id', user.id)
             .order('created_at', { ascending: false }),
           supabase.from('payments')
@@ -3587,13 +3688,12 @@ const UserDashboard = ({ user, onLogout, onResendVerification, onOpenBackendModa
                     const now = new Date();
                     const start = subscription.start_date ? new Date(subscription.start_date) : null;
                     const end = subscription.end_date ? new Date(subscription.end_date) : null;
-                    const totalDays = subscription.duration_days ||
-                      (start && end ? Math.max(1, Math.ceil((end - start) / 86400000)) : 0);
-                    const passed = start ? Math.max(0, Math.min(totalDays, Math.floor((now - start) / 86400000))) : 0;
-                    const remaining = end ? Math.max(0, Math.ceil((end - now) / 86400000)) : 0;
-                    const expired = Boolean(end && now > end) ||
-                      ['expired', 'canceled'].includes(subscription.subscription_status);
-                    const status = expired ? 'Expired' : subscription.subscription_status;
+                    const calendar = getSubscriptionCalendarView(subscription, now);
+                    const statusClass = calendar.isCurrent
+                      ? calendar.daysRemaining <= 7
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-700';
 
                     return (
                       <>
@@ -3604,7 +3704,7 @@ const UserDashboard = ({ user, onLogout, onResendVerification, onOpenBackendModa
                           </div>
                           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                             <div className="text-xs text-slate-500">Total Plan Duration</div>
-                            <div className="font-bold mt-1">{totalDays || '—'} Days</div>
+                            <div className="font-bold mt-1">{calendar.totalDays || '—'} Days</div>
                           </div>
                           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                             <div className="text-xs text-slate-500">Plan Start Date</div>
@@ -3616,30 +3716,21 @@ const UserDashboard = ({ user, onLogout, onResendVerification, onOpenBackendModa
                           </div>
                           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                             <div className="text-xs text-slate-500">Days Passed</div>
-                            <div className="font-bold mt-1">{passed} Days</div>
+                            <div className="font-bold mt-1">{calendar.daysPassed} Days</div>
                           </div>
                           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
                             <div className="text-xs text-slate-500">Days Remaining</div>
-                            <div className="font-bold mt-1">{remaining} Days</div>
+                            <div className="font-bold mt-1">{calendar.daysRemaining} Days</div>
                           </div>
                         </div>
-                        <div className={`p-3 rounded-xl border text-xs ${expired ? 'bg-rose-50 border-rose-200 text-rose-700' : remaining <= 7 ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-emerald-50 border-emerald-200 text-emerald-800'}`}>
-                          Subscription Status: <strong>{status}</strong>
-                          {!expired && remaining <= 7 && ` — ${remaining} days remaining`}
+                        <div className={`p-3 rounded-xl border text-xs ${statusClass}`}>
+                          Subscription Status: <strong>{calendar.status}</strong>
+                          {calendar.isCurrent && calendar.daysRemaining <= 7 && ` — ${calendar.daysRemaining} days remaining`}
+                          {!calendar.isCurrent && ' — CAD access requires an eligible subscription period.'}
                         </div>
                       </>
                     );
                   })()}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                      <div className="text-xs text-slate-500">Used CAD Time</div>
-                      <div className="font-bold mt-1">{dashboardData.subscription.used_time ?? 0} min</div>
-                    </div>
-                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-                      <div className="text-xs text-slate-500">Remaining CAD Time</div>
-                      <div className="font-bold mt-1">{dashboardData.subscription.remaining_time ?? '—'} min</div>
-                    </div>
-                  </div>
                   <div className="space-y-2">
                     {dashboardData.usageLogs.map((log) => (
                       <div key={log.id} className="flex flex-wrap justify-between gap-2 p-3 rounded-lg border border-slate-200 text-xs">
@@ -4133,6 +4224,7 @@ export default function App() {
     isDesktopAuthFlow && requestedAuthView === 'register' ? 'signup' : 'signin'
   );
   const [desktopHandoffPending, setDesktopHandoffPending] = useState(false);
+  const [desktopHandoffComplete, setDesktopHandoffComplete] = useState(false);
   const [showBackendModal, setShowBackendModal] = useState(false);
   const [currentUser, setCurrentUser] = useState(null);
   const [hasSession, setHasSession] = useState(false);
@@ -4148,6 +4240,7 @@ export default function App() {
     payments: [],
     invoices: [],
     sessions: [],
+    usageLogs: [],
     plans: [],
     accessAudit: []
   });
@@ -4156,6 +4249,8 @@ export default function App() {
   const authRequestId = useRef(0);
   const dashboardHandoffPromise = useRef(null);
   const desktopAdminNoticeInFlight = useRef(false);
+  const desktopRegistrationNoticeInFlight = useRef(false);
+  const desktopAuthIntent = useRef(null);
   const refreshAdminData = () => setAdminRefreshVersion((version) => version + 1);
 
   const [signInForm, setSignInForm] = useState({ email: '', password: '', rememberMe: false });
@@ -4201,9 +4296,15 @@ export default function App() {
   const [passwordUpdateError, setPasswordUpdateError] = useState('');
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const desktopHandoffInFlight = useRef(false);
+  const logDesktopAuth = (stage) => {
+    if (isDesktopAuthFlow && import.meta.env.DEV) {
+      console.info(`[WinCAD auth] ${stage}`);
+    }
+  };
 
   const returnToWinCadAfterSignIn = async (session) => {
     if (!isDesktopAuthFlow || !session || desktopHandoffInFlight.current) return;
+    logDesktopAuth('browser.handoff_started');
     desktopHandoffInFlight.current = true;
     setDesktopHandoffPending(true);
     setAuthError('');
@@ -4222,6 +4323,7 @@ export default function App() {
       if (!response.ok) {
         throw new Error(result.error || 'WinCAD could not verify this account.');
       }
+      logDesktopAuth('browser.handoff_code_issued');
       if (!/^[A-Za-z0-9_-]{32,128}$/.test(result.code || '')) {
         throw new Error('The WinCAD handoff service returned an invalid one-time code.');
       }
@@ -4232,13 +4334,46 @@ export default function App() {
         || callbackUrl.pathname !== '/auth/callback') {
         throw new Error('The WinCAD callback configuration is invalid.');
       }
-      callbackUrl.searchParams.set('code', result.code);
-      callbackUrl.searchParams.set('state', desktopState);
-      window.location.replace(callbackUrl.toString());
+      logDesktopAuth('browser.callback_post_started');
+      await postWinCadCallback(callbackUrl, {
+        code: result.code,
+        state: desktopState
+      }, 'Could not securely return to WinCAD.');
+      logDesktopAuth('browser.callback_listener_acknowledged');
+      setDesktopHandoffPending(false);
+      setDesktopHandoffComplete(true);
+      try {
+        window.location.assign('wincad://activate');
+        logDesktopAuth('browser.activation_protocol_requested');
+      } catch (error) {
+        logDesktopAuth(`browser.activation_protocol_failed_${error instanceof Error ? error.name : 'unknown'}`);
+      }
     } catch (error) {
+      logDesktopAuth(`browser.handoff_failed_${error instanceof Error ? error.name : 'unknown'}`);
       desktopHandoffInFlight.current = false;
       setDesktopHandoffPending(false);
       setAuthError(error.message || 'Could not securely return to WinCAD.');
+    }
+  };
+
+  const postWinCadCallback = async (callbackUrl, payload, fallbackMessage) => {
+    const response = await fetch(callbackUrl.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+      credentials: 'omit',
+      mode: 'cors',
+      referrerPolicy: 'no-referrer'
+    });
+    if (!response.ok) {
+      let result = {};
+      try {
+        result = await response.json();
+      } catch {
+        result = {};
+      }
+      throw new Error(result.error || fallbackMessage);
     }
   };
 
@@ -4246,28 +4381,50 @@ export default function App() {
     if (!isDesktopAuthFlow || desktopAdminNoticeInFlight.current) return;
     desktopAdminNoticeInFlight.current = true;
     try {
-      const response = await fetch('/api/wincad/config', { cache: 'no-store' });
-      const config = await response.json();
-      if (!response.ok) {
-        throw new Error(config.error || 'Could not notify WinCAD about the Admin sign-in.');
-      }
-
-      const callbackUrl = new URL(config.callbackUrl);
-      if (callbackUrl.protocol !== 'http:'
-        || callbackUrl.hostname !== '127.0.0.1'
-        || callbackUrl.pathname !== '/auth/callback') {
-        throw new Error('The WinCAD callback configuration is invalid.');
-      }
-      callbackUrl.searchParams.set('state', desktopState);
-      callbackUrl.searchParams.set('status', 'admin-dashboard');
-      await fetch(callbackUrl.toString(), { cache: 'no-store', mode: 'no-cors' });
+      await notifyWinCadCallbackStatus(
+        'admin-dashboard',
+        'Could not notify WinCAD about the Admin sign-in.'
+      );
     } catch (error) {
       desktopAdminNoticeInFlight.current = false;
       setAuthError(error.message || 'WinCAD could not be notified about the Admin sign-in.');
     }
   };
 
-  const syncAuthSession = async (session) => {
+  const notifyWinCadCallbackStatus = async (status, fallbackMessage) => {
+    const response = await fetch('/api/wincad/config', { cache: 'no-store' });
+    const config = await response.json();
+    if (!response.ok) {
+      throw new Error(config.error || fallbackMessage);
+    }
+
+    const callbackUrl = new URL(config.callbackUrl);
+    if (callbackUrl.protocol !== 'http:'
+      || callbackUrl.hostname !== '127.0.0.1'
+      || callbackUrl.pathname !== '/auth/callback') {
+      throw new Error('The WinCAD callback configuration is invalid.');
+    }
+    await postWinCadCallback(callbackUrl, {
+      state: desktopState,
+      status
+    }, fallbackMessage);
+  };
+
+  const notifyWinCadRegistrationPending = async () => {
+    if (!isDesktopAuthFlow || desktopRegistrationNoticeInFlight.current) return;
+    desktopRegistrationNoticeInFlight.current = true;
+    try {
+      await notifyWinCadCallbackStatus(
+        'registration-pending',
+        'Could not notify WinCAD that registration was submitted.'
+      );
+    } catch (error) {
+      desktopRegistrationNoticeInFlight.current = false;
+      setAuthError(error.message || 'WinCAD could not be notified that registration was submitted.');
+    }
+  };
+
+  const syncAuthSession = async (session, { allowDesktopHandoff = false } = {}) => {
     const requestId = ++authRequestId.current;
 
     if (!session) {
@@ -4277,7 +4434,15 @@ export default function App() {
       return;
     }
 
+    if (isDesktopAuthFlow && !allowDesktopHandoff) {
+      setCurrentUser(null);
+      setHasSession(false);
+      setAuthLoading(false);
+      return;
+    }
+
     try {
+      logDesktopAuth('browser.profile_check_started');
       const { data: profile, error } = await supabase
         .from('profiles')
         .select('id, full_name, email, phone_number, company_name, country, city, address_line_1, address_line_2, pin_code, gst_number, invoice_number, receipt_number, invoice_number_assigned_at, receipt_number_assigned_at, role, software_access_status, approval_status, email_confirmed_at, approved_at, approved_by, rejected_at, rejected_by')
@@ -4302,6 +4467,7 @@ export default function App() {
                 ? 'This account does not have active WinCAD software access. Contact an administrator.'
                 : '';
       if (blockedMessage) {
+        logDesktopAuth('browser.profile_check_denied');
         setCurrentUser(null);
         setHasSession(false);
         setAuthLoading(false);
@@ -4314,6 +4480,7 @@ export default function App() {
       }
 
       const metadata = session.user.user_metadata || {};
+      logDesktopAuth(`browser.profile_check_passed_role_${role.toLowerCase()}`);
       setAuthError('');
       setCurrentUser({
         id: profile.id,
@@ -4346,14 +4513,15 @@ export default function App() {
       });
       setHasSession(true);
       setAuthLoading(false);
-      if (role === 'USER' && softwareAccessStatus === 'ACTIVE') {
+      if (isDesktopAuthFlow && allowDesktopHandoff && role === 'USER' && softwareAccessStatus === 'ACTIVE') {
         await returnToWinCadAfterSignIn(session);
-      } else if (role === 'ADMIN') {
+      } else if (isDesktopAuthFlow && allowDesktopHandoff && role === 'ADMIN') {
         void notifyWinCadAdminLogin();
       }
       return role;
     } catch (error) {
       if (requestId !== authRequestId.current) return;
+      logDesktopAuth(`browser.profile_check_failed_${error instanceof Error ? error.name : 'unknown'}`);
       setCurrentUser(null);
       setHasSession(false);
       setAuthError(
@@ -4380,8 +4548,10 @@ export default function App() {
         setAuthView('updatePassword');
         setPasswordUpdateError('');
       }
+      const allowDesktopHandoff = !isDesktopAuthFlow
+        || (event === 'SIGNED_IN' && desktopAuthIntent.current === 'login');
       window.setTimeout(() => {
-        if (active) void syncAuthSession(session);
+        if (active) void syncAuthSession(session, { allowDesktopHandoff });
       }, 0);
     });
 
@@ -4448,7 +4618,7 @@ export default function App() {
       setUsersTotalCount(0);
       setUsersLoadError('');
       setUsersLoading(false);
-      setAdminData({ projects: [], subscriptions: [], payments: [], invoices: [], sessions: [], plans: [], accessAudit: [] });
+      setAdminData({ projects: [], subscriptions: [], payments: [], invoices: [], sessions: [], usageLogs: [], plans: [], accessAudit: [] });
       return undefined;
     }
 
@@ -4495,16 +4665,17 @@ export default function App() {
           rejectedBy: profile.rejected_by || null,
           createdAt: profile.created_at
         })));
-        const [projectsResult, subscriptionsResult, paymentsResult, invoicesResult, sessionsResult, plansResult, accessAuditResult] = await Promise.all([
+        const [projectsResult, subscriptionsResult, paymentsResult, invoicesResult, sessionsResult, usageLogsResult, plansResult, accessAuditResult] = await Promise.all([
           supabase.from('projects').select('id, user_id, project_name, project_status, project_type, created_at, updated_at').order('updated_at', { ascending: false }).limit(200),
           supabase.from('subscriptions').select('id, user_id, plan_id, plan_name, duration_days, subscription_status, payment_status, start_date, end_date, manual_payment_confirmed, manual_payment_confirmed_at, manual_payment_confirmed_by, created_at').order('created_at', { ascending: false }).limit(1000),
           supabase.from('payments').select('id, user_id, subscription_id, amount, currency, payment_status, payment_method, transaction_id, transaction_reference, subscription_period, payment_date, created_at').order('payment_date', { ascending: false }).limit(200),
           supabase.from('invoices').select('id, user_id, payment_id, invoice_number, purchased_product, purchase_date, customer_name, customer_email, billing_amount, tax_amount, total_amount, payment_status, plan_id, duration_value, duration_unit, created_at').order('created_at', { ascending: false }).limit(200),
           supabase.from('user_login_sessions').select('id, user_id, device_name, device_type, operating_system, browser, ip_address, login_at, last_active_at, logout_at, status').order('login_at', { ascending: false }).limit(200),
+          supabase.from('usage_logs').select('id, user_id, subscription_id, session_start, session_end, duration_minutes, activity_description').order('session_start', { ascending: false }).limit(1000),
           supabase.from('subscription_plans').select('id, name, duration_days, duration_value, duration_unit, price, amount, currency, is_active, status, created_at, updated_at').order('created_at', { ascending: false }).limit(200),
           supabase.from('software_access_audit').select('id, user_id, admin_id, action, reason, created_at').order('created_at', { ascending: false }).limit(200)
         ]);
-        const adminError = [projectsResult, subscriptionsResult, paymentsResult, invoicesResult, sessionsResult, plansResult, accessAuditResult].find((result) => result.error);
+        const adminError = [projectsResult, subscriptionsResult, paymentsResult, invoicesResult, sessionsResult, usageLogsResult, plansResult, accessAuditResult].find((result) => result.error);
         if (adminError) throw adminError.error;
         setAdminData({
           projects: projectsResult.data || [],
@@ -4512,6 +4683,7 @@ export default function App() {
           payments: paymentsResult.data || [],
           invoices: invoicesResult.data || [],
           sessions: sessionsResult.data || [],
+          usageLogs: usageLogsResult.data || [],
           plans: plansResult.data || [],
           accessAudit: accessAuditResult.data || []
         });
@@ -4542,6 +4714,7 @@ export default function App() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, refreshAdminData)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'subscriptions' }, refreshAdminData)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, refreshAdminData)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'usage_logs' }, refreshAdminData)
       .subscribe();
     return () => {
       void supabase.removeChannel(channel);
@@ -4604,12 +4777,15 @@ export default function App() {
 
     setIsSigningIn(true);
     try {
+      if (isDesktopAuthFlow) desktopAuthIntent.current = 'login';
+      logDesktopAuth('browser.supabase_login_submitted');
       const { data, error } = await supabase.auth.signInWithPassword({
         email: emailToUse.trim().toLowerCase(),
         password: passToUse
       });
       if (error) throw error;
-      const accessResult = await syncAuthSession(data.session);
+      logDesktopAuth('browser.supabase_login_succeeded');
+      const accessResult = await syncAuthSession(data.session, { allowDesktopHandoff: true });
       if (accessResult && !['ADMIN', 'USER'].includes(accessResult)) {
         setSignInAlert({
           type: 'error',
@@ -4617,6 +4793,7 @@ export default function App() {
         });
       }
     } catch (err) {
+      logDesktopAuth(`browser.supabase_login_failed_${err instanceof Error ? err.name : 'unknown'}`);
       const emailNotConfirmed = err?.code === 'email_not_confirmed'
         || /email not confirmed/i.test(err?.message || '');
       setCanResendSignInConfirmation(emailNotConfirmed);
@@ -4625,6 +4802,7 @@ export default function App() {
         message: getSupabaseAuthErrorMessage(err, 'Sign in failed.')
       });
     } finally {
+      if (isDesktopAuthFlow) desktopAuthIntent.current = null;
       setIsSigningIn(false);
     }
   };
@@ -4701,6 +4879,7 @@ export default function App() {
         throw new Error('Registration is unavailable until an Admin saves invoice and receipt prefixes in Settings.');
       }
 
+      if (isDesktopAuthFlow) desktopAuthIntent.current = 'register';
       const { data, error } = await supabase.auth.signUp({
         email: regForm.email.trim().toLowerCase(),
         password: regForm.password,
@@ -4737,13 +4916,15 @@ export default function App() {
       setSignInAlert({
         type: 'success',
         message: isDesktopAuthFlow
-          ? 'Registration submitted. Confirm your email and wait for an administrator to approve your account. Then return to WinCAD and choose Log In. Registration does not grant CAD access.'
+          ? 'Registration submitted. Confirm your email and wait for an administrator to approve your account. Then choose Log In in WinCAD. Registration does not grant CAD access.'
           : 'Account created with Pending Approval. Confirm your email, then wait for an administrator to approve your account before signing in.'
       });
       setAuthError('');
+      await notifyWinCadRegistrationPending();
     } catch (err) {
       setRegAlert({ type: 'error', message: getSupabaseAuthErrorMessage(err, 'Registration failed.') });
     } finally {
+      if (isDesktopAuthFlow) desktopAuthIntent.current = null;
       setIsRegistering(false);
     }
   };
@@ -4845,6 +5026,19 @@ export default function App() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-700">
         <div className="text-sm font-medium">Returning securely to WinCAD…</div>
+      </div>
+    );
+  }
+
+  if (desktopHandoffComplete) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-700 p-6 text-center">
+        <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-lg">
+          <h1 className="text-2xl font-bold text-slate-900">Sign-in handoff sent</h1>
+          <p className="mt-3 text-sm leading-relaxed text-slate-600">
+            WinCAD received your sign-in handoff. No further action is needed here; you can leave this tab open or close it.
+          </p>
+        </div>
       </div>
     );
   }

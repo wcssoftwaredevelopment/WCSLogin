@@ -1,5 +1,5 @@
--- Apply after the schema, all profile/dashboard/billing extensions, manual
--- payment confirmation, and user_billing_documents.sql.
+-- Apply after the schema, profile/dashboard/billing extensions, and manual
+-- payment confirmation. user_billing_documents.sql depends on this workflow.
 BEGIN;
 
 CREATE EXTENSION IF NOT EXISTS pg_net WITH SCHEMA extensions;
